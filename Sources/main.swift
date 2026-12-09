@@ -54,15 +54,34 @@ enum WiFi {
     @discardableResult
     static func set(_ on: Bool) -> Bool {
         if let i = iface {
-            do { try i.setPower(on); return true }
-            catch { Log.write("CoreWLAN setPower(\(on)) failed: \(error) — falling back to networksetup") }
+            do {
+                try i.setPower(on)
+                if i.powerOn() == on { return true }
+                usleep(100_000)
+                if i.powerOn() == on { return true }
+                Log.write("CoreWLAN setPower(\(on)) returned without changing powerOn — falling back to networksetup")
+            } catch {
+                Log.write("CoreWLAN setPower(\(on)) failed: \(error) — falling back to networksetup")
+            }
         }
         // Fallback: networksetup works for admin users without sudo.
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
         p.arguments = ["-setairportpower", iface?.interfaceName ?? "en0", on ? "on" : "off"]
-        do { try p.run(); p.waitUntilExit(); return p.terminationStatus == 0 }
-        catch { Log.write("networksetup failed: \(error)"); return false }
+        let errPipe = Pipe()
+        p.standardError = errPipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            if p.terminationStatus == 0 { return true }
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            Log.write("networksetup exited with status \(p.terminationStatus): \(errText)")
+            return false
+        } catch {
+            Log.write("networksetup failed: \(error)")
+            return false
+        }
     }
 }
 
@@ -97,6 +116,12 @@ enum Prefs {
     static var weDisabledWiFi: Bool {
         get { d.bool(forKey: "weDisabledWiFi") }
         set { d.set(newValue, forKey: "weDisabledWiFi") }
+    }
+    /// Tracks whether the user explicitly disabled launch-at-login from the menu,
+    /// so we can automatically re-register if a macOS upgrade (e.g. macOS 27 BTM) resets it.
+    static var userDisabledLoginItem: Bool {
+        get { d.bool(forKey: "userDisabledLoginItem") }
+        set { d.set(newValue, forKey: "userDisabledLoginItem") }
     }
 }
 
@@ -151,8 +176,14 @@ final class Controller {
             if Lid.isClosed { disable(reason: "system will sleep (lid closed)") }
             IOAllowPowerChange(rootPort, id)
         case kMsgSystemHasPoweredOn:
-            if !Lid.isClosed { restoreIfNeeded(reason: "wake (lid open)") }
-            else { Log.write("Wake with lid closed (dark wake/Power Nap) — keeping Wi‑Fi off") }
+            if !Lid.isClosed {
+                restoreIfNeeded(reason: "wake (lid open)")
+            } else if Prefs.weDisabledWiFi && WiFi.isOn {
+                Log.write("Wake with lid closed (dark wake) had Wi‑Fi on — disabling again")
+                disable(reason: "dark wake (lid closed)")
+            } else {
+                Log.write("Wake with lid closed (dark wake/Power Nap) — keeping Wi‑Fi off")
+            }
         default: break
         }
         onChange?()
@@ -195,10 +226,14 @@ enum SelfInstaller {
 
     static func terminateOtherInstances() {
         let myPID = ProcessInfo.processInfo.processIdentifier
-        if let bundleID = Bundle.main.bundleIdentifier {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) where app.processIdentifier != myPID {
-                app.terminate()
-            }
+        guard let bundleID = Bundle.main.bundleIdentifier else { return }
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != myPID }
+        others.forEach { $0.terminate() }
+        // Wait up to 1.5s for terminated instances to exit so LaunchServices doesn't hit -600
+        let deadline = Date().addingTimeInterval(1.5)
+        while Date() < deadline && others.contains(where: { !$0.isTerminated }) {
+            usleep(50_000)
         }
     }
 
@@ -215,8 +250,6 @@ enum SelfInstaller {
         Log.write("Self-installing from \(currentURL.path) to \(destURL.path)")
         let fm = FileManager.default
         do {
-            // Brief pause to allow any previous instance to release files
-            usleep(200_000)
             if fm.fileExists(atPath: destURL.path) {
                 try fm.removeItem(at: destURL)
             }
@@ -229,12 +262,30 @@ enum SelfInstaller {
             try? xattr.run()
             xattr.waitUntilExit()
 
-            // Launch installed copy in /Applications
-            let openProc = Process()
-            openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            openProc.arguments = ["-n", destURL.path, "--args", "--installed"]
-            try openProc.run()
-            openProc.waitUntilExit()
+            // Refresh LaunchServices registration for the replaced bundle
+            let lsreg = Process()
+            lsreg.executableURL = URL(fileURLWithPath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+            lsreg.arguments = ["-f", destURL.path]
+            try? lsreg.run()
+            lsreg.waitUntilExit()
+
+            // Launch installed copy in /Applications (retry once if LaunchServices returns transient -600)
+            var launchStatus: Int32 = -1
+            for attempt in 1...2 {
+                let openProc = Process()
+                openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                openProc.arguments = ["-n", destURL.path, "--args", "--installed"]
+                try openProc.run()
+                openProc.waitUntilExit()
+                launchStatus = openProc.terminationStatus
+                if launchStatus == 0 { break }
+                Log.write("Launch attempt \(attempt) exited with \(launchStatus), retrying...")
+                usleep(300_000)
+            }
+            guard launchStatus == 0 else {
+                throw NSError(domain: "LidWiFi.SelfInstaller", code: Int(launchStatus),
+                              userInfo: [NSLocalizedDescriptionKey: "open exited with \(launchStatus)"])
+            }
 
             Log.write("Self-install succeeded; exiting temporary instance.")
             exit(0)
@@ -260,12 +311,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshIcon()
 
         let justInstalled = CommandLine.arguments.contains("--installed")
-        if justInstalled || UserDefaults.standard.object(forKey: "loginItemInitialized") == nil {
-            UserDefaults.standard.set(true, forKey: "loginItemInitialized")
-            if SMAppService.mainApp.status != .enabled {
-                try? SMAppService.mainApp.register()
+        if justInstalled { Prefs.userDisabledLoginItem = false }
+        let statusBefore = SMAppService.mainApp.status
+        if justInstalled || (!Prefs.userDisabledLoginItem && statusBefore != .enabled && statusBefore != .requiresApproval) {
+            do {
+                try SMAppService.mainApp.register()
+                Log.write("Login item registered (was \(statusBefore.rawValue), now \(SMAppService.mainApp.status.rawValue))")
+            } catch {
+                Log.write("Login item auto-register failed (was \(statusBefore.rawValue)): \(error)")
             }
+        } else if statusBefore == .requiresApproval {
+            Log.write("Login item requires user approval in System Settings -> Login Items & Extensions")
         }
+        UserDefaults.standard.set(true, forKey: "loginItemInitialized")
 
         // Show visual confirmation in the menu bar when installed or launched interactively
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -339,6 +397,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             #selector(toggleClamshell)))
         menu.addItem(toggle("Abrir al iniciar sesión", SMAppService.mainApp.status == .enabled,
                             #selector(toggleLogin)))
+        if SMAppService.mainApp.status == .requiresApproval {
+            menu.addItem(NSMenuItem(title: "Aprobar en Ajustes del Sistema…", action: #selector(openLoginSettings),
+                                    keyEquivalent: "").with(target: self))
+        }
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Ver registro…", action: #selector(openLog), keyEquivalent: "l")
             .with(target: self))
@@ -358,15 +420,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleClamshell() { Prefs.includeClamshellMode.toggle() }
     @objc private func toggleLogin() {
         do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
-            else { try SMAppService.mainApp.register() }
+            if SMAppService.mainApp.status == .enabled {
+                Prefs.userDisabledLoginItem = true
+                try SMAppService.mainApp.unregister()
+            } else {
+                Prefs.userDisabledLoginItem = false
+                try SMAppService.mainApp.register()
+            }
         } catch {
             Log.write("Login item error: \(error)")
             let a = NSAlert(); a.messageText = "No se pudo cambiar el inicio de sesión"
-            a.informativeText = "\(error.localizedDescription)\nMueve la app a /Applications e inténtalo de nuevo."
+            a.informativeText = "\(error.localizedDescription)\nMueve la app a /Applications o apruébalo en Ajustes del Sistema → Ítems de inicio."
             a.runModal()
         }
     }
+    @objc private func openLoginSettings() { SMAppService.openSystemSettingsLoginItems() }
     @objc private func openLog() { NSWorkspace.shared.open(Log.url) }
     @objc private func quit() {
         controller.restoreIfNeeded(reason: "quit")

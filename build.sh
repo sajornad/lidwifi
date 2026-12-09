@@ -23,8 +23,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>1.1.0</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -60,8 +60,10 @@ echo "Built $DMG and ./LidWiFi.dmg"
 
 if [[ "${1:-}" == "--install" ]]; then
   pkill -x LidWiFi 2>/dev/null || true
+  while pgrep -x LidWiFi >/dev/null 2>&1; do sleep 0.1; done
   rm -rf /Applications/LidWiFi.app
   cp -R "$APP" /Applications/
-  open /Applications/LidWiFi.app --args --installed
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/LidWiFi.app 2>/dev/null || true
+  open -n /Applications/LidWiFi.app --args --installed
   echo "Installed and launched /Applications/LidWiFi.app"
 fi
